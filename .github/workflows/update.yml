@@ -1,0 +1,196 @@
+name: Update GCC
+
+# Manual only: Actions -> Update GCC -> Run workflow (from the main branch).
+# Mirrors the latest Eva GCC release from mvaisakh/gcc-build into this repo:
+#   eva-gcc-arm64-<tag>.xz  ->  branch gcc-arm64
+#   eva-gcc-arm-<tag>.xz    ->  branch gcc-arm
+# Each branch is replaced with a single orphan commit holding only the
+# toolchain contents (plus .eva_tag), so `git clone --depth=1 -b <branch>`
+# always fetches just the newest GCC and the repo does not grow with every
+# update.
+on:
+  workflow_dispatch:
+    inputs:
+      force_update:
+        description: "Paksa update walaupun tag di branch sudah sama dengan rilis terbaru"
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: "Tag rilis Eva GCC tertentu (kosongkan untuk rilis terbaru)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-gcc
+  cancel-in-progress: false
+
+env:
+  # Same upstream endpoints as build.sh.
+  GCC_RELEASES_API: https://api.github.com/repos/mvaisakh/gcc-build/releases/latest
+  GCC_DOWNLOAD_URL: https://github.com/mvaisakh/gcc-build/releases/download
+
+jobs:
+  update:
+    name: Update gcc-arm64 and gcc-arm branches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Update GCC branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_FORCE: ${{ inputs.force_update }}
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="${GITHUB_REPOSITORY}"
+          REMOTE_URL="https://github.com/${REPO}.git"
+          WORK_DIR="${RUNNER_TEMP}/gcc-update"
+          mkdir -p "${WORK_DIR}"
+
+          # Let git push over HTTPS with the workflow token.
+          gh auth setup-git
+
+          api_get() {
+            curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$1"
+          }
+
+          # --- Resolve the target release tag (build.sh: GCC_TAG) -----------
+          if [ -n "${INPUT_TAG}" ]; then
+            if ! printf '%s' "${INPUT_TAG}" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+              echo "::error::Tag tidak valid: ${INPUT_TAG}"
+              exit 1
+            fi
+            RELEASE_API="https://api.github.com/repos/mvaisakh/gcc-build/releases/tags/${INPUT_TAG}"
+          else
+            RELEASE_API="${GCC_RELEASES_API}"
+          fi
+
+          api_get "${RELEASE_API}" > "${WORK_DIR}/release.json"
+          GCC_TAG="$(jq -er '.tag_name // empty' "${WORK_DIR}/release.json")"
+          if [ -z "${GCC_TAG}" ]; then
+            echo "::error::Gagal membaca tag_name dari ${RELEASE_API}"
+            exit 1
+          fi
+          echo "Target Eva GCC tag: ${GCC_TAG}"
+
+          # Make sure both assets exist in that release before touching
+          # either branch, so the two branches never end up mismatched
+          # because one archive was missing upstream.
+          for asset in "eva-gcc-arm64-${GCC_TAG}.xz" "eva-gcc-arm-${GCC_TAG}.xz"; do
+            if ! jq -e --arg name "${asset}" \
+                '.assets[] | select(.name == $name)' \
+                "${WORK_DIR}/release.json" > /dev/null; then
+              echo "::error::Asset ${asset} tidak ada di rilis ${GCC_TAG}"
+              exit 1
+            fi
+          done
+
+          # --- Read the tag currently stored on a branch (.eva_tag) ---------
+          # Same marker build.sh writes into tc/gcc-arm64 and tc/gcc-arm.
+          # A missing branch or missing file simply means "not stored yet".
+          current_tag() {
+            curl -fsSL \
+              -H "Accept: application/vnd.github.raw+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${REPO}/contents/.eva_tag?ref=$1" \
+              2> /dev/null | tr -d '[:space:]' || true
+          }
+
+          summary() {
+            printf '%s\n' "$1" >> "${GITHUB_STEP_SUMMARY}"
+          }
+
+          summary "## Update GCC"
+          summary ""
+          summary "| Branch | Tag sebelumnya | Tag target | Status |"
+          summary "| --- | --- | --- | --- |"
+
+          # --- Download, verify, and force-push one branch ------------------
+          update_branch() {
+            local branch="$1" asset="$2" binary="$3"
+            local dir="${WORK_DIR}/${branch}"
+            local archive="${WORK_DIR}/${asset}"
+            local version large_files
+
+            echo "Downloading Eva GCC ${branch} (${GCC_TAG})..."
+            curl -fL --retry 3 --retry-delay 5 \
+              -o "${archive}" "${GCC_DOWNLOAD_URL}/${GCC_TAG}/${asset}"
+
+            mkdir -p "${dir}"
+            # Same extraction as build.sh; tar auto-detects the format.
+            tar xf "${archive}" --strip-components=1 -C "${dir}"
+            rm -f "${archive}"
+
+            if [ ! -x "${dir}/bin/${binary}" ]; then
+              echo "::error::bin/${binary} tidak ditemukan/tidak executable di ${asset}"
+              return 1
+            fi
+            version="$("${dir}/bin/${binary}" --version | head -n 1)"
+            echo "${version}"
+
+            # GitHub rejects pushes containing a file of 100 MiB or more.
+            large_files="$(find "${dir}" -type f -size +104857599c -print)"
+            if [ -n "${large_files}" ]; then
+              echo "::error::File berikut >= 100 MiB dan akan ditolak GitHub:"
+              printf '%s\n' "${large_files}" | while read -r f; do du -h "${f}"; done
+              return 1
+            fi
+
+            printf '%s\n' "${GCC_TAG}" > "${dir}/.eva_tag"
+
+            # Single orphan commit: the branch stores only the newest GCC,
+            # with no history of older toolchains to clone or keep around.
+            git -C "${dir}" init -q -b "${branch}"
+            git -C "${dir}" config user.name "vergilantte"
+            git -C "${dir}" config user.email "xvergilantte@gmail.com"
+            git -C "${dir}" add -A
+            git -C "${dir}" commit -q \
+              -m "${branch}: update Eva GCC to ${GCC_TAG}" \
+              -m "Source: mvaisakh/gcc-build release ${GCC_TAG} (${asset})" \
+              -m "${version}"
+            git -C "${dir}" push --force "${REMOTE_URL}" \
+              "HEAD:refs/heads/${branch}"
+
+            rm -rf "${dir}"
+          }
+
+          # Decide per branch first, then update only what is outdated
+          # (or everything when force_update is checked).
+          declare -A ASSET=( [gcc-arm64]="eva-gcc-arm64-${GCC_TAG}.xz"
+                             [gcc-arm]="eva-gcc-arm-${GCC_TAG}.xz" )
+          declare -A BINARY=( [gcc-arm64]="aarch64-elf-gcc"
+                              [gcc-arm]="arm-eabi-gcc" )
+
+          for branch in gcc-arm64 gcc-arm; do
+            installed="$(current_tag "${branch}")"
+            if [ "${installed}" = "${GCC_TAG}" ] && [ "${INPUT_FORCE}" != "true" ]; then
+              echo "${branch} sudah di tag ${GCC_TAG}, dilewati."
+              summary "| ${branch} | ${installed} | ${GCC_TAG} | dilewati (sudah terbaru) |"
+              continue
+            fi
+
+            update_branch "${branch}" "${ASSET[${branch}]}" "${BINARY[${branch}]}"
+            summary "| ${branch} | ${installed:-<belum ada>} | ${GCC_TAG} | diperbarui |"
+          done
+
+          summary ""
+          summary "Clone toolchain terbaru:"
+          summary ""
+          summary '```sh'
+          summary "git clone --depth=1 -b gcc-arm64 https://github.com/${REPO}.git tc/gcc-arm64"
+          summary "git clone --depth=1 -b gcc-arm https://github.com/${REPO}.git tc/gcc-arm"
+          summary '```'
